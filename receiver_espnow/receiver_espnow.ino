@@ -1,23 +1,29 @@
 #include <WiFi.h>
 #include <esp_now.h>
 
-// Callback: runs whenever a packet arrives
+#define LED_PIN 2
+
+volatile bool newData = false;
+volatile int receivedValue = 0;
+
+// Callback: runs whenever a packet arrives. Keep it short (no delay() here).
 void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  int counter;
-  memcpy(&counter, data, sizeof(counter));
-  Serial.println("Received: " + String(counter));
-  digitalWrite(8, LOW); // Turn LED on
-  delay(500);
-  digitalWrite(8, HIGH); // Turn LED on
+  if (len != sizeof(int)) return;
+  memcpy((void*)&receivedValue, data, sizeof(receivedValue));
+  newData = true;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
-  WiFi.mode(WIFI_STA); // ESP-NOW needs STA mode, but it does NOT connect to any network
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH); // LED off (active-low)
 
-  // Print this board's MAC address — you need to paste this into the SENDER sketch
+  WiFi.mode(WIFI_STA);
+  delay(1000);
+
+  // Paste this MAC into the SENDER sketch
   Serial.print("This receiver's MAC address: ");
   Serial.println(WiFi.macAddress());
 
@@ -25,12 +31,18 @@ void setup() {
     Serial.println("[FAILED] esp_now_init error");
     return;
   }
-  
-  pinMode(8, OUTPUT);
+
   esp_now_register_recv_cb(onDataRecv);
-  Serial.println("Ready. Waiting for counter...");
+  Serial.println("Ready. Waiting for numbers...");
 }
 
 void loop() {
-  // Nothing needed here — onDataRecv fires automatically
+  if (newData) {
+    newData = false;
+    Serial.println("Received: " + String(receivedValue));
+
+    digitalWrite(LED_PIN, LOW);  // LED on
+    delay(500);
+    digitalWrite(LED_PIN, HIGH); // LED off
+  }
 }
