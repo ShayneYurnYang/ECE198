@@ -1,23 +1,21 @@
 #include <WiFi.h>
 #include <esp_now.h>
 
-// Receiver's STA MAC address (from the receiver's serial monitor)
+// Receiver's STA MAC address
 uint8_t receiverMAC[] = {0x8C, 0x94, 0xDF, 0x46, 0x52, 0x64};
 
-const unsigned long SEND_INTERVAL_MS = 5000; // send every 5 seconds
-unsigned long lastSend = 0;
-int counter = 0;
+typedef struct {
+  char name[16];
+  int heartRate;
+  int reps;
+} patientInfo;
 
-// Callback: confirms whether the last send succeeded
 void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
   Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Send OK" : "Send FAILED");
 }
 
-void setup() {
-  Serial.begin(115200);
-  delay(1000);
-
-  WiFi.mode(WIFI_STA); // ESP-NOW needs STA mode, but does NOT connect to any network
+void setupSending(const uint8_t *mac) {
+  WiFi.mode(WIFI_STA);
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("[FAILED] esp_now_init error");
@@ -27,29 +25,38 @@ void setup() {
   esp_now_register_send_cb(onDataSent);
 
   esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, receiverMAC, 6);
-  peerInfo.channel = 0; // use current Wi-Fi channel
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = 0;
   peerInfo.encrypt = false;
 
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {
     Serial.println("[FAILED] Could not add peer");
     return;
   }
+}
 
-  Serial.println("Ready. Sending a number every 5 seconds...");
-  lastSend = millis() - SEND_INTERVAL_MS; // send the first one immediately
+void sendData(const char *name, int heartRate, int reps) {
+  patientInfo packet = {};
+  strlcpy(packet.name, name, sizeof(packet.name));
+  packet.heartRate = heartRate;
+  packet.reps = reps;
+
+  Serial.println("Sending: " + String(packet.name) + ", HR " + String(packet.heartRate) + ", reps " + String(packet.reps));
+
+  esp_err_t result = esp_now_send(receiverMAC, (uint8_t *)&packet, sizeof(packet));
+  if (result != ESP_OK) {
+    Serial.println("esp_now_send error");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  setupSending(receiverMAC);
 }
 
 void loop() {
-  unsigned long now = millis();
-  if (now - lastSend >= SEND_INTERVAL_MS) {
-    lastSend = now;
-
-    Serial.println("Sending: " + String(counter));
-    esp_err_t result = esp_now_send(receiverMAC, (uint8_t*)&counter, sizeof(counter));
-    if (result != ESP_OK) {
-      Serial.println("esp_now_send error");
-    }
-    counter++;
-  }
+  sendData("John", 72, 10);
+  delay(2000);
 }
