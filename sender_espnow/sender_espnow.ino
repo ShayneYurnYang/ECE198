@@ -1,5 +1,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
+#include <Wire.h>
+#include <DFRobot_MAX30102.h>
 
 // Receiver's STA MAC address
 uint8_t receiverMAC[] = {0x8C, 0x94, 0xDF, 0x46, 0x52, 0x64};
@@ -9,6 +11,17 @@ typedef struct {
   int heartRate;
   int reps;
 } patientInfo;
+
+// ---------- MAX30102 ----------
+DFRobot_MAX30102 particleSensor;
+const uint32_t FINGER_THRESHOLD = 50000;   // IR below this = no finger (tune)
+
+// ---------- HR smoothing ----------
+const int NUM_READINGS = 3;    // readings combined per reported HR (each = 100 samples, ~4 s)
+const int MIN_READINGS = 2;    // need at least this many before reporting
+int hrHistory[NUM_READINGS];
+int hrCount = 0, hrIdx = 0;
+int invalidStreak = 0;         // consecutive invalid readings
 
 void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
   Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Send OK" : "Send FAILED");
@@ -49,20 +62,80 @@ void sendData(const char *name, int heartRate, int reps) {
   }
 }
 
+// Returns heart rate in BPM from one 100-sample batch, or 0 if invalid
+int readHeartRate() {
+  int32_t spo2, heartRate;
+  int8_t spo2Valid, heartRateValid;
+
+  particleSensor.heartrateAndOxygenSaturation(&spo2, &spo2Valid, &heartRate, &heartRateValid);
+
+  if (!heartRateValid || heartRate < 30 || heartRate > 220) return 0;
+  return heartRate;
+}
+
+void resetHistory() {
+  hrCount = 0;
+  hrIdx = 0;
+  invalidStreak = 0;
+}
+
+void addReading(int hr) {
+  hrHistory[hrIdx] = hr;
+  hrIdx = (hrIdx + 1) % NUM_READINGS;
+  if (hrCount < NUM_READINGS) hrCount++;
+}
+
+// Median of stored readings (robust to a single outlier)
+int medianHR() {
+  int sorted[NUM_READINGS];
+  memcpy(sorted, hrHistory, hrCount * sizeof(int));
+
+  for (int i = 1; i < hrCount; i++) {        // insertion sort
+    int key = sorted[i], j = i - 1;
+    while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
+    sorted[j + 1] = key;
+  }
+
+  if (hrCount % 2 == 1) return sorted[hrCount / 2];
+  return (sorted[hrCount / 2 - 1] + sorted[hrCount / 2]) / 2;
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
   setupSending(receiverMAC);
+
+  // ESP32 default I2C pins: SDA = GPIO21, SCL = GPIO22
+  while (!particleSensor.begin()) {
+    Serial.println("MAX30102 not found!");
+    delay(1000);
+  }
+
+  // 100 Hz / 4 averaging = 25 Hz effective (required by the HR algorithm)
+  particleSensor.sensorConfiguration(50, SAMPLEAVG_4, MODE_MULTILED,
+                                     SAMPLERATE_100, PULSEWIDTH_411,
+                                     ADCRANGE_16384);
 }
 
 void loop() {
-  sendData("John", 72+random(1,11), 10+random(1,11));
-  delay(2000);
-  sendData("Jill", 72+random(1,11), 10+random(1,11));
-  delay(2000);
-  sendData("Jayden", 72+random(1,11), 10+random(1,11));
-  delay(2000);
-  sendData("Audrey", 72+random(1,11), 10+random(1,11));
-  delay(2000);
+  // No finger: clear history, send 0, wait
+  if (particleSensor.getIR() < FINGER_THRESHOLD) {
+    resetHistory();
+    sendData("John", 0, 10+random(1,11));
+    delay(2000);
+    return;
+  }
+
+  int hr = readHeartRate();              // blocks ~4 s (100 samples)
+
+  if (hr > 0) {
+    addReading(hr);
+    invalidStreak = 0;
+  } else if (++invalidStreak >= NUM_READINGS) {
+    resetHistory();                      // too many bad readings: data is stale
+  }
+
+  int reportedHR = (hrCount >= MIN_READINGS) ? medianHR() : 0;
+  sendData("John", reportedHR, 10+random(1,11));
 }
