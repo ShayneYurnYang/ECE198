@@ -57,6 +57,12 @@ void setup() {
 }
 
 void loop() {
-  sendData("John", 72, 10);
+  sendData("John", 72+random(1,11), 10+random(1,11));
+  delay(2000);
+  sendData("Jill", 72+random(1,11), 10+random(1,11));
+  delay(2000);
+  sendData("Jayden", 72+random(1,11), 10+random(1,11));
+  delay(2000);
+  sendData("Audrey", 72+random(1,11), 10+random(1,11));
   delay(2000);
 }
