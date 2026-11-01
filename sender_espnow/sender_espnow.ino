@@ -1,5 +1,47 @@
 #include <WiFi.h>
 #include <esp_now.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// Screen Variables
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+//display
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+void displayInfo(){
+  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+}
+
+void showReading(const char *name, int heartRate, int reps) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  // Name
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(name);
+
+  // Heart rate (big)
+  display.setTextSize(3);
+  display.setCursor(0, 16);
+  display.print(heartRate);
+  display.setTextSize(1);
+  display.print(" bpm");
+
+  // Reps
+  display.setCursor(0, 52);
+  display.print("Reps: ");
+  display.print(reps);
+
+  display.display();   // nothing appears until this is called
+}
+
 
 // Receiver's STA MAC address
 uint8_t receiverMAC[] = {0x8C, 0x94, 0xDF, 0x46, 0x52, 0x64};
@@ -42,6 +84,7 @@ void sendData(const char *name, int heartRate, int reps) {
   packet.reps = reps;
 
   Serial.println("Sending: " + String(packet.name) + ", HR " + String(packet.heartRate) + ", reps " + String(packet.reps));
+  showReading(packet.name, packet.heartRate, packet.reps); 
 
   esp_err_t result = esp_now_send(receiverMAC, (uint8_t *)&packet, sizeof(packet));
   if (result != ESP_OK) {
@@ -54,6 +97,7 @@ void setup() {
   delay(1000);
 
   setupSending(receiverMAC);
+  displayInfo();
 }
 
 void loop() {
@@ -65,4 +109,12 @@ void loop() {
   delay(2000);
   sendData("Audrey", 72+random(1,11), 10+random(1,11));
   delay(2000);
+
+  //display
+  // Must clear the display before putting anything on it
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(5, 0);
+  display.display();
+
 }
