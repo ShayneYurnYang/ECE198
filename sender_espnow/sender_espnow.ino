@@ -29,6 +29,14 @@
 constexpr int SDA_PIN = 8;
 constexpr int SCL_PIN = 9;
 
+constexpr int LED_GREEN  = 4;
+constexpr int LED_ORANGE = 6;
+constexpr int LED_RED    = 7;
+
+//---------- Exercise heartrate range ----------
+constexpr int HR_LOW  = 100;   // below this = orange
+constexpr int HR_HIGH = 150;   // above this = red
+
 // ---------- Rep counter settings (ported from the working accelerometer sketch) ----------
 constexpr uint32_t SAMPLE_MS        = 10;    // ~100 readings per second
 constexpr float    TRIGGER_MS2      = 3.0f;  // Lower = more sensitive
@@ -210,6 +218,13 @@ uint32_t medianInterval() {
   }
   if (beatCount % 2 == 1) return sorted[beatCount / 2];
   return (sorted[beatCount / 2 - 1] + sorted[beatCount / 2]) / 2;
+}
+
+void updateZoneLeds() {
+  const bool valid = heartRate > 0;
+  digitalWrite(LED_ORANGE, valid && heartRate < HR_LOW);
+  digitalWrite(LED_GREEN,  valid && heartRate >= HR_LOW && heartRate <= HR_HIGH);
+  digitalWrite(LED_RED,    valid && heartRate > HR_HIGH);
 }
 
 // Called once for every detected heartbeat peak (time t in ms).
@@ -479,11 +494,13 @@ void setup() {
   delay(1000);
   Serial.println("\nHR + rep counter sender (ESP32-C3)");
 
-  Wire.begin(SDA_PIN, SCL_PIN, 4000 00);
-
+  Wire.begin(SDA_PIN, SCL_PIN, 400000);
+  
   initializeDisplay();
   setupSending(receiverMAC);
-
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_ORANGE, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
   // MAX30102
   hrSensorReady = particleSensor.begin();
   if (hrSensorReady) {
@@ -525,6 +542,7 @@ void loop() {
   }
 
   updateHeartRate();
+  updateZoneLeds();
   handleSerial();
 
   // Send on a new rep, a new HR value, or every SEND_INTERVAL_MS
