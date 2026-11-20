@@ -29,13 +29,12 @@
 constexpr int SDA_PIN = 8;
 constexpr int SCL_PIN = 9;
 
-constexpr int LED_GREEN  = 4;
-constexpr int LED_ORANGE = 6;
-constexpr int LED_RED    = 7;
+constexpr int LED_GREEN = 6;
+constexpr int LED_RED   = 7;
 
 //---------- Exercise heartrate range ----------
-constexpr int HR_LOW  = 100;   // below this = orange
-constexpr int HR_HIGH = 150;   // above this = red
+constexpr int HR_LOW  = 50;   // below this = out of range (red)
+constexpr int HR_HIGH = 150;   // above this = out of range (red)
 
 // ---------- Rep counter settings (ported from the working accelerometer sketch) ----------
 constexpr uint32_t SAMPLE_MS        = 10;    // ~100 readings per second
@@ -54,7 +53,7 @@ constexpr bool COUNT_FULL_CYCLE = true;
 constexpr bool REP_STARTS_UP    = true;      // false if your rep starts with a downward move
 
 // ---------- Heart rate settings ----------
-constexpr uint32_t FINGER_THRESHOLD = 50000; // IR below this = no finger (tune)
+constexpr uint32_t FINGER_THRESHOLD = 10000; // IR below this = no finger (tune)
 constexpr uint32_t HR_SAMPLE_MS     = 35;    // sensor makes a sample every 40 ms (25 Hz)
 constexpr float    HR_MIN_AMPLITUDE = 20.0f; // smallest pulse (ADC counts) accepted as a beat
 constexpr uint32_t MIN_BEAT_MS      = 300;   // 200 bpm
@@ -203,7 +202,6 @@ void resetHeartRate() {
   a0 = a1 = a2 = 0;
   p0 = p1 = p2 = 0;
   warmup = 0;
-  heartRate = 0;
 }
 
 // Median of stored beat intervals (robust to a single bad beat)
@@ -221,19 +219,17 @@ uint32_t medianInterval() {
 }
 
 void updateZoneLeds() {
-  const bool valid = heartRate > 0;
-  digitalWrite(LED_ORANGE, valid && heartRate < HR_LOW);
-  digitalWrite(LED_GREEN,  valid && heartRate >= HR_LOW && heartRate <= HR_HIGH);
-  digitalWrite(LED_RED,    valid && heartRate > HR_HIGH);
+  const bool valid   = heartRate >= 0;
+  const bool inRange = heartRate >= HR_LOW && heartRate <= HR_HIGH;
+  digitalWrite(LED_GREEN, valid && inRange);
+  digitalWrite(LED_RED,   valid && !inRange);
 }
-
 // Called once for every detected heartbeat peak (time t in ms).
 void handleBeat(uint32_t t) {
   if (haveBeat) {
     const uint32_t dt = t - lastBeatMs;
     if (dt > MAX_BEAT_MS) {
       clearBeats();                          // lost the pulse for a while: start over
-      heartRate = 0;
     } else {
       bool ok = true;
       if (beatCount >= MIN_BEATS) {          // reject intervals far from the recent median
@@ -252,7 +248,6 @@ void handleBeat(uint32_t t) {
         }
       } else if (++rejectStreak >= 4) {
         clearBeats();                        // readings keep disagreeing: start over
-        heartRate = 0;
       }
     }
   }
@@ -302,7 +297,6 @@ void updateHeartRate() {
 
   if (haveBeat && now - lastBeatMs > 3000) { // no beats for 3 s: reading is stale
     clearBeats();
-    heartRate = 0;
   }
 }
 
@@ -499,7 +493,6 @@ void setup() {
   initializeDisplay();
   setupSending(receiverMAC);
   pinMode(LED_GREEN, OUTPUT);
-  pinMode(LED_ORANGE, OUTPUT);
   pinMode(LED_RED, OUTPUT);
   // MAX30102
   hrSensorReady = particleSensor.begin();
