@@ -84,10 +84,10 @@ constexpr uint32_t HR_MAX_HOLD_MS   = 10000; // give up on the held value after 
 constexpr uint32_t SEND_INTERVAL_MS = 1000;  // heartbeat; also sends instantly on a new rep
 constexpr uint32_t DISPLAY_MS       = 300;   // fastest OLED redraw (each redraw blocks ~25 ms)
 constexpr bool     PRINT_SENDS      = true; // true: log every ESP-NOW send
-const char *PATIENT_NAME = "John";
+const char *PATIENT_NAME = "Group 48";
 
 // Receiver's STA MAC address
-uint8_t receiverMAC[] = {0x8C, 0x94, 0xDF, 0x46, 0x52, 0x64};
+uint8_t receiverMAC[] = {0x30, 0x76, 0xF5, 0x91, 0x5F, 0x94};
 
 typedef struct {
   char name[16];
