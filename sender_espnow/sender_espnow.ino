@@ -9,11 +9,11 @@
 //   SDA -> GPIO8   (MPU6050 SDA, MAX30102 SDA, OLED SDA)
 //   SCL -> GPIO9   (MPU6050 SCL, MAX30102 SCL, OLED SCL)
 //   3V3 and GND to all three.   MPU6050 0x68, MAX30102 0x57, OLED 0x3C
-//   (If you want other pins, change SDA_PIN / SCL_PIN: any free GPIO works.)
 //
-// HEART RATE: the old library call blocked for ~4 s, which would freeze the
-// rep counter. This version reads one sample every ~35 ms and finds heartbeats
-// itself, so everything runs in loop() with no tasks and no bus conflicts.
+// REPS: tracks the gravity direction with the gyro, integrates vertical
+// acceleration into vertical speed, and counts a move each time the speed
+// clearly changes direction. The speed a move must reach adapts to how fast
+// the patient moves.
 
 #include <WiFi.h>
 #include <esp_now.h>
@@ -32,23 +32,29 @@ constexpr int SCL_PIN = 9;
 constexpr int LED_GREEN = 6;
 constexpr int LED_RED   = 7;
 
-//---------- Exercise heartrate range ----------
-constexpr int HR_LOW  = 50;   // below this = out of range (red)
+// ---------- Exercise heart rate range ----------
+constexpr int HR_LOW  = 50;    // below this = out of range (red)
 constexpr int HR_HIGH = 150;   // above this = out of range (red)
 
-// ---------- Rep counter settings (ported from the working accelerometer sketch) ----------
-constexpr uint32_t SAMPLE_MS        = 10;    // ~100 readings per second
-constexpr float    TRIGGER_MS2      = 3.0f;  // Lower = more sensitive
-constexpr float    QUIET_MS2        = 1.0f;
-constexpr float    STILL_CHANGE_MS2 = 0.8f;
-constexpr uint32_t COOLDOWN_MS      = 450;
-constexpr uint32_t QUIET_TIME_MS    = 200;
-constexpr bool     PRINT_READINGS   = false; // true: print X/Y/Z for debugging
+// ---------- Rep counter settings ----------
+constexpr uint32_t SAMPLE_MS           = 10;    // ~100 readings per second
+constexpr float    MIN_MOVE_SPEED      = 0.08f; // m/s: the slowest move that can ever count
+constexpr float    MOVE_FRACTION       = 0.4f;  // a move must reach this fraction of your typical peak speed
+constexpr float    REVERSE_FRACTION    = 0.5f;  // a reversal must reach this fraction of the last move's peak
+constexpr float    START_TYPICAL_SPEED = 0.35f; // first guess of your typical peak speed (m/s); learned after that
+constexpr float    VELOCITY_TAU_S      = 3.0f;  // speed estimate slowly leaks back to 0 (stops drift)
+constexpr float    GRAVITY_TAU_S       = 2.0f;  // how slowly the gravity estimate follows the accelerometer
+constexpr float    QUIET_MS2           = 0.6f;  // "still" = acceleration within this of gravity...
+constexpr float    QUIET_GYRO          = 0.3f;  // ...and rotation below this (rad/s)...
+constexpr uint32_t QUIET_TIME_MS       = 150;   // ...for this long
+constexpr uint32_t MIN_MOVE_MS         = 300;   // minimum time between direction changes
+constexpr bool     PRINT_MOVES         = true;  // log every move and its peak speed
+constexpr bool     PRINT_READINGS      = false; // true: print "accel speed" for the Serial Plotter
 
 // What counts as one rep:
-//   COUNT_FULL_CYCLE = true  -> one movement in REP_STARTS_UP's direction followed
-//                               by one in the opposite direction = 1 rep
-//   COUNT_FULL_CYCLE = false -> every movement in REP_STARTS_UP's direction = 1 rep
+//   COUNT_FULL_CYCLE = true  -> a move in REP_STARTS_UP's direction followed by
+//                               a move in the opposite direction = 1 rep
+//   COUNT_FULL_CYCLE = false -> every move in REP_STARTS_UP's direction = 1 rep
 constexpr bool COUNT_FULL_CYCLE = true;
 constexpr bool REP_STARTS_UP    = true;      // false if your rep starts with a downward move
 
@@ -60,10 +66,24 @@ constexpr uint32_t MIN_BEAT_MS      = 300;   // 200 bpm
 constexpr uint32_t MAX_BEAT_MS      = 1500;  // 40 bpm
 constexpr int      BEAT_HISTORY     = 5;     // intervals averaged (median)
 constexpr int      MIN_BEATS        = 3;     // intervals needed before reporting
-constexpr bool     PRINT_HR_SIGNAL  = false; // true: print "ir filtered" for the Serial Plotter
+constexpr bool     PRINT_HR_SIGNAL  = false; // true: print "raw filtered" for the Serial Plotter
 
-// ---------- Sending ----------
+// Band-pass filter: keeps only frequencies a heartbeat can have
+constexpr float    HR_FS            = 25.0f; // sensor sample rate after averaging (Hz)
+constexpr float    HR_HIGHPASS_HZ   = 0.6f;  // removes slow drift, breathing, pressure changes (~36 bpm)
+constexpr float    HR_LOWPASS_HZ    = 3.5f;  // removes noise faster than a heartbeat (~210 bpm)
+
+// Motion gating: arm movement swamps the pulse signal, so pause beat detection
+// while moving and keep showing the last good value
+constexpr float    HR_MOTION_MS2    = 1.5f;  // acceleration change counted as "moving"
+constexpr float    HR_MOTION_GYRO   = 1.0f;  // rotation (rad/s) counted as "moving"
+constexpr uint32_t HR_MOTION_HOLD_MS = 500;  // keep ignoring beats this long after motion stops
+constexpr uint32_t HR_MAX_HOLD_MS   = 10000; // give up on the held value after this long without a good beat
+
+// ---------- Sending / display ----------
 constexpr uint32_t SEND_INTERVAL_MS = 1000;  // heartbeat; also sends instantly on a new rep
+constexpr uint32_t DISPLAY_MS       = 300;   // fastest OLED redraw (each redraw blocks ~25 ms)
+constexpr bool     PRINT_SENDS      = true; // true: log every ESP-NOW send
 const char *PATIENT_NAME = "John";
 
 // Receiver's STA MAC address
@@ -128,7 +148,9 @@ void showReading(const char *name, int heartRate, int reps) {
 
 // ---------- ESP-NOW ----------
 void onDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
-  Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Send OK" : "Send FAILED");
+  if (PRINT_SENDS || status != ESP_NOW_SEND_SUCCESS) {
+    Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Send OK" : "Send FAILED");
+  }
 }
 
 void setupSending(const uint8_t *mac) {
@@ -158,8 +180,9 @@ void sendData(const char *name, int heartRate, int reps) {
   packet.heartRate = heartRate;
   packet.reps = reps;
 
-  Serial.println("Sending: " + String(packet.name) + ", HR " + String(packet.heartRate) + ", reps " + String(packet.reps));
-  showReading(packet.name, packet.heartRate, packet.reps);
+  if (PRINT_SENDS) {
+    Serial.printf("Sending: %s, HR %d, reps %d\n", packet.name, packet.heartRate, packet.reps);
+  }
 
   esp_err_t result = esp_now_send(receiverMAC, (uint8_t *)&packet, sizeof(packet));
   if (result != ESP_OK) {
@@ -182,9 +205,45 @@ bool haveBeat = false;
 uint32_t lastBeatMs = 0;
 int rejectStreak = 0;
 
+uint32_t lastAcceptedMs = 0;              // time of the last beat that passed all checks
+uint32_t lastMotionMs = 0;                // set by the rep counter whenever the arm moves
+
+// Second-order IIR filter (biquad), Butterworth response
+struct Biquad {
+  float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+  float z1 = 0, z2 = 0;
+
+  void setup(bool highpass, float fc, float fs) {
+    const float w0 = 2.0f * PI * fc / fs;
+    const float cw = cosf(w0);
+    const float alpha = sinf(w0) / (2.0f * 0.7071f);
+    const float a0 = 1.0f + alpha;
+    if (highpass) {
+      b0 = (1.0f + cw) / 2.0f / a0;
+      b1 = -(1.0f + cw) / a0;
+    } else {
+      b0 = (1.0f - cw) / 2.0f / a0;
+      b1 = (1.0f - cw) / a0;
+    }
+    b2 = b0;
+    a1 = -2.0f * cw / a0;
+    a2 = (1.0f - alpha) / a0;
+  }
+
+  float step(float x) {
+    const float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+
+  void reset() { z1 = z2 = 0; }
+};
+
+Biquad hrHighpass, hrLowpass;
+
 float irBaseline = 0, envelope = 0;
-float a0 = 0, a1 = 0, a2 = 0;             // last 3 filtered values -> 3-point average
-float p0 = 0, p1 = 0, p2 = 0;             // last 3 smoothed values -> peak detection
+float p0 = 0, p1 = 0, p2 = 0;             // last 3 filtered values -> peak detection
 uint32_t prevSampleMs = 0;
 int warmup = 0;
 
@@ -197,9 +256,11 @@ void clearBeats() {
 void resetHeartRate() {
   clearBeats();
   haveBeat = false;
+  heartRate = 0;
   irBaseline = 0;
   envelope = 0;
-  a0 = a1 = a2 = 0;
+  hrHighpass.reset();
+  hrLowpass.reset();
   p0 = p1 = p2 = 0;
   warmup = 0;
 }
@@ -219,11 +280,12 @@ uint32_t medianInterval() {
 }
 
 void updateZoneLeds() {
-  const bool valid   = heartRate >= 0;
+  const bool valid   = heartRate > 0;
   const bool inRange = heartRate >= HR_LOW && heartRate <= HR_HIGH;
   digitalWrite(LED_GREEN, valid && inRange);
   digitalWrite(LED_RED,   valid && !inRange);
 }
+
 // Called once for every detected heartbeat peak (time t in ms).
 void handleBeat(uint32_t t) {
   if (haveBeat) {
@@ -242,6 +304,7 @@ void handleBeat(uint32_t t) {
         beatIdx = (beatIdx + 1) % BEAT_HISTORY;
         if (beatCount < BEAT_HISTORY) beatCount++;
         rejectStreak = 0;
+        lastAcceptedMs = t;
         if (beatCount >= MIN_BEATS) {
           const int bpm = (int)(60000UL / medianInterval());
           heartRate = (bpm >= 30 && bpm <= 220) ? bpm : 0;
@@ -260,19 +323,28 @@ void processIR(float ir, uint32_t now) {
   const uint32_t peakT = prevSampleMs;       // a peak at p1 happened one sample ago
   prevSampleMs = now;
 
+  // Remove the large DC level first so the band-pass starts without a big jump
   if (irBaseline == 0) irBaseline = ir;
-  irBaseline += 0.02f * (ir - irBaseline);   // slow moving average = DC level
+  irBaseline += 0.02f * (ir - irBaseline);
   // Each beat pushes blood into the finger and LOWERS reflected IR, so invert
   // the signal to make beats show up as peaks.
   const float ac = irBaseline - ir;
-  a0 = a1; a1 = a2; a2 = ac;
-  const float s = (a0 + a1 + a2) / 3.0f;
+  const float s = hrLowpass.step(hrHighpass.step(ac));   // 0.6-3.5 Hz band-pass
   p0 = p1; p1 = p2; p2 = s;
+
+  if (PRINT_HR_SIGNAL) Serial.printf("%.1f %.1f\n", ac, s);
+
+  if (warmup < 50) { ++warmup; return; }     // ~2 s for the filters to settle
+
+  // Arm is moving: the signal is mostly motion, not pulse. Skip detection,
+  // keep the last heart rate, and don't let an interval span the motion.
+  if (now - lastMotionMs < HR_MOTION_HOLD_MS) {
+    haveBeat = false;
+    envelope = 0;
+    return;
+  }
+
   envelope = fmaxf(s, envelope * 0.985f);    // recent peak height, decays slowly
-
-  if (PRINT_HR_SIGNAL) Serial.printf("%.0f %.1f\n", ir - irBaseline, s);
-
-  if (++warmup < 50) return;                 // ~2 s for the baseline to settle
 
   if (p1 > p0 && p1 >= p2 && p1 > HR_MIN_AMPLITUDE && p1 > 0.5f * envelope &&
       (!haveBeat || peakT - lastBeatMs >= MIN_BEAT_MS)) {
@@ -295,7 +367,12 @@ void updateHeartRate() {
   }
   processIR((float)ir, now);
 
-  if (haveBeat && now - lastBeatMs > 3000) { // no beats for 3 s: reading is stale
+  if (haveBeat && now - lastBeatMs > 3000) { // no beats for 3 s while still: start over
+    clearBeats();
+    haveBeat = false;
+  }
+  if (heartRate > 0 && now - lastAcceptedMs > HR_MAX_HOLD_MS) {
+    heartRate = 0;                           // held value is too old to trust
     clearBeats();
   }
 }
@@ -305,19 +382,21 @@ void updateHeartRate() {
 // =====================================================================
 Adafruit_MPU6050 mpu;
 float restX, restY, restZ;
-float quietX, quietY, quietZ;
-float quietSumX, quietSumY, quietSumZ;
-uint32_t quietSamples = 0;
+float gyroBiasX = 0, gyroBiasY = 0, gyroBiasZ = 0;
 float gravityMagnitude;
+float gX, gY, gZ;                 // current gravity direction in sensor coordinates
+float velocity = 0;               // vertical speed, m/s (+ = up)
+float prevVertical = 0;           // previous vertical acceleration (trapezoid integration)
+float peakSpeed = 0;              // fastest speed in the current move
+float typicalSpeed = START_TYPICAL_SPEED;   // learned peak speed of your moves
+int8_t moveDir = 0;               // current move: 1 up, -1 down, 0 none
 bool mpuReady = false;
-bool armed = false;
 bool quietTiming = false;
-uint8_t positiveSamples = 0;
-uint8_t negativeSamples = 0;
 uint32_t lastSample = 0;
-uint32_t lastGesture = 0;
+uint32_t lastMove = 0;
 uint32_t quietSince = 0;
 uint32_t lastDebug = 0;
+uint32_t prevRepMs = 0;
 
 int reps = 0;
 bool firstHalfDone = false;   // for full-cycle counting
@@ -327,8 +406,8 @@ void addRep() {
   Serial.printf("REP %d\n", reps);
 }
 
-// Called for every detected flick. Turns up/down flicks into reps.
-void registerFlick(bool up) {
+// Called for every detected up/down move. Turns moves into reps.
+void registerMove(bool up) {
   if (!COUNT_FULL_CYCLE) {
     if (up == REP_STARTS_UP) addRep();
     return;
@@ -343,10 +422,23 @@ void registerFlick(bool up) {
   }
 }
 
+// When move ends, log it and learn how fast this person moves.
+void finishMove() {
+  if (moveDir == 0) return;
+  if (PRINT_MOVES) {
+    Serial.printf("   (%s move peaked at %.2f m/s)\n", moveDir > 0 ? "up" : "down", peakSpeed);
+  }
+  // Limit how much one odd move can change the learned speed
+  const float p = fminf(fmaxf(peakSpeed, 0.5f * typicalSpeed), 2.0f * typicalSpeed);
+  typicalSpeed += 0.3f * (p - typicalSpeed);
+}
+
 // Calibration needs one continuous second of nearly unchanged readings.
+// Also measures the gyro's zero offset.
 bool calibrate() {
   Serial.println("Keep the sensor still in your normal holding position...");
   float sumX = 0, sumY = 0, sumZ = 0;
+  float sumGX = 0, sumGY = 0, sumGZ = 0;
   float previousX = 0, previousY = 0, previousZ = 0;
   int count = 0;
   const uint32_t start = millis();
@@ -366,10 +458,10 @@ bool calibrate() {
         (count > 0 && change > 0.5f)) {
       count = 0;
       sumX = sumY = sumZ = 0;
+      sumGX = sumGY = sumGZ = 0;
     } else {
-      sumX += x;
-      sumY += y;
-      sumZ += z;
+      sumX += x;  sumY += y;  sumZ += z;
+      sumGX += g.gyro.x;  sumGY += g.gyro.y;  sumGZ += g.gyro.z;
       ++count;
     }
     previousX = x;
@@ -379,6 +471,10 @@ bool calibrate() {
       restX = sumX / count;
       restY = sumY / count;
       restZ = sumZ / count;
+      gyroBiasX = sumGX / count;
+      gyroBiasY = sumGY / count;
+      gyroBiasZ = sumGZ / count;
+      gX = restX;  gY = restY;  gZ = restZ;
       return true;
     }
     delay(SAMPLE_MS);
@@ -386,7 +482,7 @@ bool calibrate() {
   return false;
 }
 
-// One accelerometer step: read, detect a flick, hand it to registerFlick().
+// One accelerometer step: track gravity, estimate vertical speed, detect moves.
 void updateRepCounter(uint32_t now) {
   sensors_event_t a, g, temperature;
   if (!mpu.getEvent(&a, &g, &temperature)) {
@@ -395,72 +491,84 @@ void updateRepCounter(uint32_t now) {
     return;
   }
 
-  const float dx = a.acceleration.x - restX;
-  const float dy = a.acceleration.y - restY;
-  const float dz = a.acceleration.z - restZ;
-  const float restMagnitude = sqrtf(restX*restX + restY*restY + restZ*restZ);
-  // At rest the accelerometer points upward. Project the change onto that
-  // direction, so the sensor need not be mounted with a particular axis up.
-  const float vertical = (dx*restX + dy*restY + dz*restZ) / restMagnitude;
-  const float magnitude = sqrtf(a.acceleration.x*a.acceleration.x +
-                                a.acceleration.y*a.acceleration.y +
-                                a.acceleration.z*a.acceleration.z);
-  const float rotation = sqrtf(g.gyro.x*g.gyro.x + g.gyro.y*g.gyro.y +
-                               g.gyro.z*g.gyro.z);
-  const bool quiet = fabsf(magnitude - gravityMagnitude) < QUIET_MS2 && rotation < 0.5f;
+  // Real elapsed time, so any loop delays don't distort the integration
+  float dt = prevRepMs ? (now - prevRepMs) * 0.001f : SAMPLE_MS * 0.001f;
+  prevRepMs = now;
+  if (dt > 0.05f) dt = 0.05f;
 
-  if (PRINT_READINGS && now - lastDebug >= 100) {
-    lastDebug = now;
-    Serial.printf("X:%.2f Y:%.2f Z:%.2f Vertical:%.2f m/s^2\n",
-                  a.acceleration.x, a.acceleration.y, a.acceleration.z, vertical);
+  const float ax = a.acceleration.x, ay = a.acceleration.y, az = a.acceleration.z;
+  const float wx = g.gyro.x - gyroBiasX;
+  const float wy = g.gyro.y - gyroBiasY;
+  const float wz = g.gyro.z - gyroBiasZ;
+
+  const float magnitude = sqrtf(ax*ax + ay*ay + az*az);
+  const float rotation  = sqrtf(wx*wx + wy*wy + wz*wz);
+
+  // Tell the heart rate code when the arm is moving
+  if (fabsf(magnitude - gravityMagnitude) > HR_MOTION_MS2 || rotation > HR_MOTION_GYRO) {
+    lastMotionMs = now;
   }
 
-  if (!armed) {
-    // Both a minimum cooldown and a still period are required to rearm.
-    // This suppresses the opposite acceleration as the hand stops.
-    const float qdx = a.acceleration.x - quietX;
-    const float qdy = a.acceleration.y - quietY;
-    const float qdz = a.acceleration.z - quietZ;
-    const bool stableWindow = !quietTiming ||
-        qdx*qdx + qdy*qdy + qdz*qdz < STILL_CHANGE_MS2*STILL_CHANGE_MS2;
-    if (quiet && stableWindow) {
-      if (!quietTiming) {
-        quietTiming = true;
-        quietSince = now;
-        quietX = a.acceleration.x;
-        quietY = a.acceleration.y;
-        quietZ = a.acceleration.z;
-        quietSumX = quietSumY = quietSumZ = 0;
-        quietSamples = 0;
-      }
-      quietSumX += a.acceleration.x;
-      quietSumY += a.acceleration.y;
-      quietSumZ += a.acceleration.z;
-      ++quietSamples;
-      if (now - lastGesture >= COOLDOWN_MS && now - quietSince >= QUIET_TIME_MS) {
-        // Refresh the upward direction only after a stable pause.
-        restX = quietSumX / quietSamples;
-        restY = quietSumY / quietSamples;
-        restZ = quietSumZ / quietSamples;
-        armed = true;
-        positiveSamples = negativeSamples = 0;
-      }
-    } else {
-      quietTiming = false;
-    }
-    return;
-  }
-
-  // Two consecutive samples reject isolated spikes.
-  positiveSamples = vertical > TRIGGER_MS2 ? positiveSamples + 1 : 0;
-  negativeSamples = vertical < -TRIGGER_MS2 ? negativeSamples + 1 : 0;
-  if (positiveSamples >= 2 || negativeSamples >= 2) {
-    const bool up = positiveSamples >= 2;
-    Serial.println(up ? "FLICK UP" : "FLICK DOWN");
-    registerFlick(up);
-    lastGesture = now;
-    armed = false;
+  // Stillness detection
+  const bool quiet = fabsf(magnitude - gravityMagnitude) < QUIET_MS2 && rotation < QUIET_GYRO;
+  if (quiet) {
+    if (!quietTiming) { quietTiming = true; quietSince = now; }
+  } else {
     quietTiming = false;
+  }
+  const bool still = quietTiming && now - quietSince >= QUIET_TIME_MS;
+
+  // Rotate the gravity estimate with the gyro, so tilting the device during a
+  // lift doesn't leak gravity into the vertical reading.
+  const float cx = wy*gZ - wz*gY;
+  const float cy = wz*gX - wx*gZ;
+  const float cz = wx*gY - wy*gX;
+  gX -= cx*dt;  gY -= cy*dt;  gZ -= cz*dt;
+
+  // Pull it gently toward the accelerometer to cancel gyro drift
+  // (strongly when still, because then the accelerometer is pure gravity).
+  const float k = still ? 0.1f : dt / GRAVITY_TAU_S;
+  gX += k*(ax - gX);  gY += k*(ay - gY);  gZ += k*(az - gZ);
+  const float gMag = sqrtf(gX*gX + gY*gY + gZ*gZ);
+
+  // Acceleration along "up", with gravity removed
+  const float vertical = (ax*gX + ay*gY + az*gZ) / gMag - gMag;
+
+  if (still) {
+    finishMove();           // a pause ends the current move
+    velocity     = 0;       // not moving: kill any drift
+    prevVertical = 0;
+    peakSpeed    = 0;
+    moveDir      = 0;       // next move in either direction can register
+  } else {
+    velocity += 0.5f * (vertical + prevVertical) * dt;
+    velocity *= expf(-dt / VELOCITY_TAU_S);
+    prevVertical = vertical;
+  }
+
+  if (PRINT_READINGS && now - lastDebug >= 20) {
+    lastDebug = now;
+    Serial.printf("%.2f %.2f\n", vertical, velocity * 10.0f);   // speed x10 to be visible
+  }
+
+  // Report a move when the speed clearly heads in a new direction
+  const float base  = fmaxf(MIN_MOVE_SPEED, MOVE_FRACTION * typicalSpeed);
+  const float speed = fabsf(velocity);
+  const int8_t dir  = velocity > 0 ? 1 : -1;
+  if (dir == moveDir) {
+    peakSpeed = fmaxf(peakSpeed, speed);
+  } else {
+    const float needed = moveDir == 0 ? base : fmaxf(base, REVERSE_FRACTION * peakSpeed);
+    if (speed > needed && now - lastMove >= MIN_MOVE_MS) {
+      finishMove();
+      moveDir = dir;
+      peakSpeed = speed;
+      lastMove = now;
+      if (PRINT_MOVES) {
+        Serial.printf("MOVE %s (needed %.2f m/s)\n", dir > 0 ? "UP" : "DOWN", needed);
+      }
+      registerMove(dir > 0);
+    }
   }
 }
 
@@ -483,18 +591,36 @@ uint32_t lastSend = 0;
 int lastSentHR = -1;
 int lastSentReps = -1;
 
+uint32_t lastDisplay = 0;
+int shownHR = -1;
+int shownReps = -1;
+
+// Redraw only when something changed, and not too often. each redraw blocks
+// the loop for ~25 ms, which would make the rep counter miss motion.
+void updateDisplay(uint32_t now) {
+  if ((heartRate != shownHR || reps != shownReps) && now - lastDisplay >= DISPLAY_MS) {
+    showReading(PATIENT_NAME, heartRate, reps);
+    shownHR = heartRate;
+    shownReps = reps;
+    lastDisplay = now;
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\nHR + rep counter sender (ESP32-C3)");
 
   Wire.begin(SDA_PIN, SCL_PIN, 400000);
-  
+
   initializeDisplay();
   setupSending(receiverMAC);
   pinMode(LED_GREEN, OUTPUT);
   pinMode(LED_RED, OUTPUT);
+
   // MAX30102
+  hrHighpass.setup(true,  HR_HIGHPASS_HZ, HR_FS);
+  hrLowpass.setup(false, HR_LOWPASS_HZ,  HR_FS);
   hrSensorReady = particleSensor.begin();
   if (hrSensorReady) {
     // 100 Hz / 4 averaging = 25 Hz effective
@@ -545,6 +671,8 @@ void loop() {
     lastSentHR = heartRate;
     lastSend = now;
   }
+
+  updateDisplay(now);
 
   delay(1);
 }
